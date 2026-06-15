@@ -63,7 +63,7 @@ func main() {
 	r.RedirectFixedPath = false     // Empêche Gin de tenter de corriger l'URL avec une redirection
 
 	// ... tes middlewares CORS et tes routes
-	r.GET("/ws/talkie", handleTalkieWebSocket)
+
 	r.GET("/ws/talkie/", handleTalkieWebSocket) //
 
 	// 3. Définition des Routes API
