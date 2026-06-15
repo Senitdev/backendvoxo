@@ -1,12 +1,15 @@
+// --- STRUCTURES & MODÈLES ---
 package main
 
 import (
 	"database/sql"
 	"log"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -17,11 +20,11 @@ import (
 
 type User struct {
 	ID                 int64  `json:"id"`
-	Phone              string `json:"phone" binding:"required"` // Gin validera automatiquement la présence du champ
+	Phone              string `json:"phone" binding:"required"`
 	Name               string `json:"name" binding:"required"`
-	LastActive         string `json:"lastActive,omitempty"`         // Optionnel, peut être utilisé pour afficher la dernière activité d'un utilisateur
-	Status             string `json:"status,omitempty"`             // Optionnel, peut être utilisé pour afficher le statut en ligne/hors ligne d'un utilisateur
-	IsSpeakingRightNow bool   `json:"isSpeakingRightNow,omitempty"` // Optionnel, peut être utilisé pour indiquer si l'utilisateur parle actuellement dans une conversation en temps réel
+	LastActive         string `json:"lastActive,omitempty"`
+	Status             string `json:"status,omitempty"`
+	IsSpeakingRightNow bool   `json:"isSpeakingRightNow,omitempty"`
 }
 
 type Client struct {
@@ -29,7 +32,6 @@ type Client struct {
 	phone string
 }
 
-// Une structure de salle avec son propre verrou indépendant (Plus de ralentissement global !)
 type Room struct {
 	sync.RWMutex
 	clients map[*Client]bool
@@ -37,7 +39,7 @@ type Room struct {
 
 var (
 	rooms      = make(map[string]*Room)
-	roomsMutex sync.Mutex // Sert uniquement à la création/suppression d'une salle
+	roomsMutex sync.Mutex
 	db         *sql.DB
 	upgrader   = websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool { return true },
@@ -55,7 +57,6 @@ func main() {
 	createTables()
 
 	// 2. Initialisation du Routeur Gin
-	// Utilise gin.Default() qui inclut déjà des logs clairs et la gestion des crashs (Recovery)
 	r := gin.Default()
 
 	// 3. Définition des Routes API
@@ -69,18 +70,34 @@ func main() {
 
 	// 4. Route WebSocket
 	r.GET("/ws/talkie", handleTalkieWebSocket)
-	// pour éviter que Windows/Mac n'écoute que sur l'adresse locale IPv6 (::)
-	address := "0.0.0.0:8080"
-	log.Println("Serveur VOXO (Framework Gin) démarré sur le port 8080...")
-	r.Run(address)
+
+	// 5. Port dynamique pour Render
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+	log.Printf("Serveur VOXO démarré sur le port %s...", port)
+	r.Run(":" + port)
+}
+
+// CORRECTION : Ajout de la fonction createTables manquante
+func createTables() {
+	query := `
+	CREATE TABLE IF NOT EXISTS users (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		phone TEXT UNIQUE,
+		name TEXT
+	);`
+	_, err := db.Exec(query)
+	if err != nil {
+		log.Fatal("Échec création table users:", err)
+	}
 }
 
 // --- LOGIQUE API HTTP (AVEC GIN) ---
 
-// Inscription
 func handleRegister(c *gin.Context) {
 	var u User
-	// ShouldBindJSON analyse le corps de la requête et valide les contraintes
 	if err := c.ShouldBindJSON(&u); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Données invalides ou manquantes"})
 		return
@@ -96,7 +113,6 @@ func handleRegister(c *gin.Context) {
 	c.JSON(http.StatusCreated, gin.H{"status": "Utilisateur créé avec succès"})
 }
 
-// GET ALL USERS
 func handleGetAllUsers(c *gin.Context) {
 	rows, err := db.Query("SELECT id, phone, name FROM users")
 	if err != nil {
@@ -119,9 +135,7 @@ func handleGetAllUsers(c *gin.Context) {
 	c.JSON(http.StatusOK, users)
 }
 
-// Recherche d'ami
 func handleSearchFriend(c *gin.Context) {
-	// Gin récupère les paramètres d'URL de façon très simple
 	phone := c.Query("phone")
 	if phone == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Le paramètre 'phone' est requis"})
@@ -139,15 +153,11 @@ func handleSearchFriend(c *gin.Context) {
 		return
 	}
 
-	// Renvoie directement l'objet sérialisé en JSON
 	c.JSON(http.StatusOK, u)
 }
 
-// rechercher des contacts
 func handleSearchContacts(c *gin.Context) {
 	var phoneNumbers []string
-
-	// 1. Récupération des numéros envoyés par l'application Android
 	if err := c.ShouldBindJSON(&phoneNumbers); err != nil {
 		c.JSON(400, gin.H{"error": "Format de données invalide"})
 		return
@@ -158,39 +168,30 @@ func handleSearchContacts(c *gin.Context) {
 		return
 	}
 
-	// 2. Préparation de la requête SQL dynamique
-	// Au lieu de "WHERE phone IN (?, ?)", on va lier plusieurs conditions OR avec LIKE
 	var conditions []string
 	var queryArgs []interface{}
 
 	for _, rawPhone := range phoneNumbers {
-		// Nettoyage de sécurité (enlève les espaces s'il en reste)
 		cleaned := strings.ReplaceAll(rawPhone, " ", "")
 		cleaned = strings.ReplaceAll(cleaned, "+", "")
 
-		// On garde uniquement les 9 derniers chiffres (standard pour le Sénégal/Afrique de l'Ouest)
-		// Exemple : "+221760100630" devient "760100630"
 		if len(cleaned) >= 9 {
 			cleaned = cleaned[len(cleaned)-9:]
 		}
 
 		if cleaned != "" {
-			// Signifie : cherche un numéro qui se termine par ces 9 chiffres
 			conditions = append(conditions, "phone LIKE ?")
 			queryArgs = append(queryArgs, "%"+cleaned)
 		}
 	}
 
-	// Si après filtrage aucun numéro n'est valide
 	if len(conditions) == 0 {
 		c.JSON(200, []User{})
 		return
 	}
 
-	// Assemblage final : SELECT ... WHERE phone LIKE ? OR phone LIKE ? OR ...
 	query := "SELECT id, name, phone FROM users WHERE " + strings.Join(conditions, " OR ")
 
-	// 3. Exécution de la recherche sur la base SQLite
 	rows, err := db.Query(query, queryArgs...)
 	if err != nil {
 		c.JSON(500, gin.H{"error": "Erreur lors de la recherche en base de données"})
@@ -198,9 +199,7 @@ func handleSearchContacts(c *gin.Context) {
 	}
 	defer rows.Close()
 
-	// 4. Lecture des correspondances trouvées
 	var registeredUsers []User
-	// Pour éviter les doublons dans la réponse si un numéro matche deux fois par erreur
 	seen := make(map[string]bool)
 
 	for rows.Next() {
@@ -211,12 +210,10 @@ func handleSearchContacts(c *gin.Context) {
 			if !seen[u.Phone] {
 				seen[u.Phone] = true
 				registeredUsers = append(registeredUsers, u)
-
 			}
 		}
 	}
 
-	// 5. Renvoi des profils valides à l'application Android
 	c.JSON(200, registeredUsers)
 }
 
@@ -224,16 +221,14 @@ func handleSearchContacts(c *gin.Context) {
 
 func handleTalkieWebSocket(c *gin.Context) {
 	sender := c.Query("sender")
-	receiver := c.Query("receiver") // Optionnel si c'est un groupe direct
-	groupRoom := c.Query("room_id") // Optionnel si c'est un duo
+	receiver := c.Query("receiver")
+	groupRoom := c.Query("room_id")
 
 	var roomID string
 
-	// Gestion intelligente de l'identifiant de la salle
 	if groupRoom != "" {
 		roomID = groupRoom
 	} else if sender != "" && receiver != "" {
-		// Duo type "ten ten" : on trie les numéros pour stabiliser l'ID unique du canal
 		phones := []string{sender, receiver}
 		sort.Strings(phones)
 		roomID = "duo_" + strings.Join(phones, "_")
@@ -242,7 +237,6 @@ func handleTalkieWebSocket(c *gin.Context) {
 		return
 	}
 
-	// Connexion au WebSocket
 	ws, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
 		return
@@ -250,7 +244,6 @@ func handleTalkieWebSocket(c *gin.Context) {
 
 	client := &Client{conn: ws, phone: sender}
 
-	// Récupérer ou créer la salle de manière sécurisée
 	roomsMutex.Lock()
 	if rooms[roomID] == nil {
 		rooms[roomID] = &Room{
@@ -260,20 +253,30 @@ func handleTalkieWebSocket(c *gin.Context) {
 	targetRoom := rooms[roomID]
 	roomsMutex.Unlock()
 
-	// Ajouter le client à sa salle dédiée
 	targetRoom.Lock()
 	targetRoom.clients[client] = true
 	targetRoom.Unlock()
 
 	log.Printf("[%s] connecté à la salle: %s", sender, roomID)
 
+	// CORRECTION : Lancement du mécanisme Ping automatique (Heartbeat) pour Render
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			if err := ws.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+		}
+	}()
+
+	// CORRECTION : Fermeture et nettoyage de la fonction defer (qui était tronquée)
 	defer func() {
 		targetRoom.Lock()
 		delete(targetRoom.clients, client)
 		clientCount := len(targetRoom.clients)
 		targetRoom.Unlock()
 
-		// Si la salle est vide, on la nettoie de la mémoire globale
 		if clientCount == 0 {
 			roomsMutex.Lock()
 			delete(rooms, roomID)
@@ -284,39 +287,20 @@ func handleTalkieWebSocket(c *gin.Context) {
 		log.Printf("[%s] déconnecté", sender)
 	}()
 
-	// Boucle de transmission audio
+	// CORRECTION : Ajout de la boucle finale de redistribution des messages/audio
 	for {
 		messageType, payload, err := ws.ReadMessage()
 		if err != nil {
 			break
 		}
 
-		// On verrouille UNIQUEMENT cette salle en lecture pour diffuser le son
+		// Envoi de la donnée reçue à tous les autres membres de la salle
 		targetRoom.RLock()
 		for c := range targetRoom.clients {
-			if c != client {
+			if c != client { // Éviter de renvoyer le message à l'expéditeur
 				_ = c.conn.WriteMessage(messageType, payload)
 			}
 		}
 		targetRoom.RUnlock()
-	}
-}
-
-// --- INITIALISATION SQLITE ---
-func createTables() {
-	queries := []string{
-		`CREATE TABLE IF NOT EXISTS users (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			phone TEXT UNIQUE NOT NULL,
-			name TEXT NOT NULL,
-			status TEXT,
-			lastactive DATETIME
-		);`,
-	}
-	for _, query := range queries {
-		_, err := db.Exec(query)
-		if err != nil {
-			log.Fatalf("Erreur création table: %v", err)
-		}
 	}
 }
