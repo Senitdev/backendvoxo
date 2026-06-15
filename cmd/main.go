@@ -58,6 +58,13 @@ func main() {
 
 	// 2. Initialisation du Routeur Gin
 	r := gin.Default()
+	// 👈 AJOUTE CES DEUX LIGNES ICI :
+	r.RedirectTrailingSlash = false // Empêche Gin de renvoyer un 301 s'il y a un slash en trop/en moins
+	r.RedirectFixedPath = false     // Empêche Gin de tenter de corriger l'URL avec une redirection
+
+	// ... tes middlewares CORS et tes routes
+	r.GET("/ws/talkie", handleTalkieWebSocket)
+	r.GET("/ws/talkie/", handleTalkieWebSocket) //
 
 	// 3. Définition des Routes API
 	api := r.Group("/api")
